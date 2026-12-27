@@ -30,6 +30,8 @@ stop_words <- c("a","an","and","are","as","at","be","by","did","do","does","for"
 
 ```{r}
 textAreaInput("q", "Question or search words", rows = 3, placeholder = "heritability of wood density in Pinus kesiya")
+actionButton("go", "Search", class = "btn-primary w-100 mb-2")
+uiOutput("boxes")
 radioButtons("mode", "Match", c("Any of the words" = "any", "All of the words" = "all", "Exact phrase" = "phrase", "Search syntax" = "raw"), "any")
 checkboxGroupInput("kind", "Search in", c("Notes" = "note", "PDF pages" = "pdf"), c("note", "pdf"))
 selectizeInput("domain", "Domain", domains, multiple = TRUE, options = list(placeholder = "any"))
@@ -38,29 +40,25 @@ sliderInput("years", "Year", yr[1], yr[2], yr, step = 1, sep = "")
 checkboxInput("noted", "Only works with a note", FALSE)
 checkboxInput("verified", "Only works with a checked reference", FALSE)
 numericInput("top", "Works to list", 50, 10, 500, 10)
-actionButton("go", "Search", class = "btn-primary w-100")
 tags$hr()
 actionButton("save", "Save this search to the review log", class = "btn-outline-secondary w-100")
 ```
 
 ## Results
 
-### Counts {height="13%"}
+### Lists
 
-```{r}
-uiOutput("boxes")
-```
-
-### Lists {height="87%"}
+#### Works {width="42%"}
 
 ```{r}
 #| title: Works, best match first
 DTOutput("hits")
 ```
 
+#### Passages {width="58%"}
+
 ```{r}
 #| title: Passages in the selected work
-uiOutput("marks")
 uiOutput("passages")
 ```
 
@@ -143,25 +141,28 @@ result <- eventReactive(input$go, {
   agg <- merge(agg, w, by = "key")
   agg <- agg[order(-agg$score), ]
   list(query = query, passages = p, works = agg)
-})
+}, ignoreNULL = FALSE)
 
 shown <- reactive(head(result()$works, input$top))
 
 output$boxes <- renderUI({
   r <- result()
-  layout_columns(
-    value_box("Works matched", nrow(r$works)),
-    value_box("Passages", nrow(r$passages)),
-    value_box("From notes", sum(r$passages$kind == "note")),
-    value_box("From PDF pages", sum(r$passages$kind == "pdf")))
+  n <- function(x) format(x, big.mark = ",")
+  tags$div(class = "stats",
+    tags$div(tags$b(n(nrow(r$works))), "works matched"),
+    tags$div(tags$b(n(nrow(r$passages))), "passages, ", n(sum(r$passages$kind == "note")), " from notes and ",
+             n(sum(r$passages$kind == "pdf")), " from PDF pages"))
 })
 
 output$hits <- renderDT({
   d <- shown()
-  datatable(data.frame(Key = d$key, Year = d$year, Title = d$title, Passages = d$passages,
-                       Note = ifelse(d$has_note == 1, "yes", ""), Score = round(d$score, 1)),
-            selection = list(mode = "single", selected = if (nrow(d)) 1), rownames = FALSE,
-            options = list(pageLength = 15, dom = "tip", scrollY = "55vh", scrollCollapse = TRUE))
+  work <- sprintf('<div class="w-title">%s</div><div class="w-meta">%s &middot; %s%s</div>',
+                  htmltools::htmlEscape(d$title), d$key, d$year, ifelse(d$has_note == 1, " &middot; note", ""))
+  datatable(data.frame(Work = work, Hits = d$passages, Score = round(d$score)),
+            escape = FALSE, selection = list(mode = "single", selected = if (nrow(d)) 1), rownames = FALSE,
+            class = "compact hover", options = list(
+              dom = "t", paging = FALSE, scrollY = "calc(100vh - 210px)", scrollCollapse = TRUE,
+              columnDefs = list(list(width = "60px", className = "dt-right", targets = c(1, 2)))))
 })
 
 chosen <- reactive({
@@ -180,7 +181,12 @@ output$passages <- renderUI({
   link <- if (nzchar(w$doi)) tags$a(href = paste0("https://doi.org/", w$doi), target = "_blank", paste0("https://doi.org/", w$doi))
           else if (nzchar(w$url)) tags$a(href = w$url, target = "_blank", w$url)
   tagList(
-    tags$p(tags$strong(w$key), tags$br(), w$citation, tags$br(), link),
+    tags$div(class = "work-head", tags$strong(w$key), tags$span(class = "year", w$year)),
+    tags$p(class = "cite", w$citation, tags$br(), link),
+    tags$div(class = "marks", tags$span("Mark for this question"),
+             actionButton("m_yes", "Relevant", class = "btn-sm btn-success"),
+             actionButton("m_no", "Not relevant", class = "btn-sm btn-outline-danger"),
+             actionButton("m_maybe", "Unsure", class = "btn-sm btn-outline-secondary")),
     tags$p(class = "fetch", "Fetch the PDF with ", tags$code(sprintf("python3 library/tools/sync-pdfs.py --get %s", w$key))),
     lapply(seq_len(nrow(head(p, 60))), function(i)
       tags$div(class = "passage", tags$span(class = "tag", label[i]), HTML(p$snip[i]))))
@@ -190,14 +196,6 @@ output$passages <- renderUI({
 marks_file <- file.path(review_dir, "screening.csv"); searches_file <- file.path(review_dir, "searches.csv")
 read_or_empty <- function(f) if (file.exists(f)) read.csv(f, stringsAsFactors = FALSE) else NULL
 log_tick <- reactiveVal(0)
-
-output$marks <- renderUI({
-  req(chosen())
-  tags$div(class = "marks", "Mark for this question ",
-           actionButton("m_yes", "Relevant", class = "btn-sm btn-success"),
-           actionButton("m_no", "Not relevant", class = "btn-sm btn-outline-danger"),
-           actionButton("m_maybe", "Unsure", class = "btn-sm btn-outline-secondary"))
-})
 
 mark <- function(decision) {
   w <- chosen(); req(w, nzchar(trimws(input$q)))
