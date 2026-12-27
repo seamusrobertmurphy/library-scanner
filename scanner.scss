@@ -1,0 +1,16 @@
+/*-- scss:defaults --*/
+// The navy of the swing-trader control centre, so the two apps read as one family.
+$primary: #14304d;
+$navbar-bg: #14304d;
+$body-bg: #eef1f4;
+$font-size-base: 0.92rem;
+
+/*-- scss:rules --*/
+.passage { border-left: 3px solid #c3cedb; padding: 0.35rem 0.7rem; margin: 0 0 0.6rem 0; background: #fff; }
+.passage .tag { display: block; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: #4a5866; margin-bottom: 0.15rem; }
+.passage mark { background: #fde68a; padding: 0 0.1rem; }
+.fetch code { font-size: 0.78rem; }
+.marks { margin-bottom: 0.7rem; }
+.marks .btn { margin-left: 0.3rem; }
+.bslib-value-box .value-box-value { font-size: 1.2rem !important; }
+.bslib-value-box .value-box-title { font-size: 0.72rem !important; }

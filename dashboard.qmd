@@ -1,0 +1,247 @@
+---
+title: "Library Scanner"
+format:
+  dashboard:
+    theme: [flatly, scanner.scss]
+    nav-buttons: []
+server: shiny
+---
+
+```{r}
+#| context: setup
+#| include: false
+library(shiny); library(DBI); library(RSQLite); library(DT); library(ggplot2); library(bslib)
+db_path    <- file.path("cache", "library.sqlite")                # built by build-index.py
+review_dir <- "review"                                            # saved searches and marks, git-ignored
+dir.create(review_dir, showWarnings = FALSE)
+con   <- dbConnect(SQLite(), db_path, flags = SQLITE_RO)
+works <- dbGetQuery(con, "select * from works")
+works$year_n <- suppressWarnings(as.integer(substr(works$year, 1, 4)))
+split_facet  <- function(x) sort(unique(trimws(unlist(strsplit(x[nzchar(x)], ";")))))
+domains <- split_facet(works$domains); places <- split_facet(works$place)
+yr <- range(works$year_n, na.rm = TRUE)
+stop_words <- c("a","an","and","are","as","at","be","by","did","do","does","for","from","how","in","is","it","of","on","or",
+                "that","the","their","there","these","this","to","was","were","what","when","where","which","who","why","with")
+```
+
+# Search
+
+## Sidebar {.sidebar width="300px"}
+
+```{r}
+textAreaInput("q", "Question or search words", rows = 3, placeholder = "heritability of wood density in Pinus kesiya")
+radioButtons("mode", "Match", c("Any of the words" = "any", "All of the words" = "all", "Exact phrase" = "phrase", "Search syntax" = "raw"), "any")
+checkboxGroupInput("kind", "Search in", c("Notes" = "note", "PDF pages" = "pdf"), c("note", "pdf"))
+selectizeInput("domain", "Domain", domains, multiple = TRUE, options = list(placeholder = "any"))
+selectizeInput("place", "Place", places, multiple = TRUE, options = list(placeholder = "any"))
+sliderInput("years", "Year", yr[1], yr[2], yr, step = 1, sep = "")
+checkboxInput("noted", "Only works with a note", FALSE)
+checkboxInput("verified", "Only works with a checked reference", FALSE)
+numericInput("top", "Works to list", 50, 10, 500, 10)
+actionButton("go", "Search", class = "btn-primary w-100")
+tags$hr()
+actionButton("save", "Save this search to the review log", class = "btn-outline-secondary w-100")
+```
+
+## Results
+
+### Counts {height="13%"}
+
+```{r}
+uiOutput("boxes")
+```
+
+### Lists {height="87%"}
+
+```{r}
+#| title: Works, best match first
+DTOutput("hits")
+```
+
+```{r}
+#| title: Passages in the selected work
+uiOutput("marks")
+uiOutput("passages")
+```
+
+# Coverage
+
+## Row
+
+```{r}
+#| title: Works matched by year
+plotOutput("by_year")
+```
+
+## Row
+
+```{r}
+#| title: Works matched by domain
+plotOutput("by_domain")
+```
+
+```{r}
+#| title: Works matched by place
+plotOutput("by_place")
+```
+
+# Review
+
+## Row
+
+```{r}
+#| title: Saved searches
+downloadButton("dl_searches", "Download as CSV")
+DTOutput("searches")
+```
+
+## Row
+
+```{r}
+#| title: Works marked for each question
+downloadButton("dl_marks", "Download as CSV")
+DTOutput("screening")
+```
+
+```{r}
+#| context: server
+fts_query <- function(q, mode) {
+  q <- trimws(q)
+  if (!nzchar(q)) return(NULL)
+  if (mode == "raw") return(q)
+  if (mode == "phrase") return(paste0('"', gsub('"', '""', q), '"'))
+  w <- regmatches(tolower(q), gregexpr("[[:alnum:]]+", tolower(q)))[[1]]
+  w <- unique(w[!w %in% stop_words])
+  if (!length(w)) return(NULL)
+  paste(sprintf('"%s"', w), collapse = if (mode == "all") " AND " else " OR ")
+}
+
+has_any <- function(field, wanted) vapply(strsplit(field, ";"), function(v) any(trimws(v) %in% wanted), logical(1))
+
+result <- eventReactive(input$go, {
+  query <- fts_query(input$q, input$mode)
+  validate(need(query, "Type a question or some words, then press Search."))
+  validate(need(length(input$kind) > 0, "Choose notes, PDF pages or both."))
+  sql <- paste0("select key, kind, section, page, bm25(passages) as score, ",
+                "snippet(passages, 4, '<mark>', '</mark>', ' ... ', 40) as snip ",
+                "from passages where passages match ? and kind in (",
+                paste(sprintf("'%s'", input$kind), collapse = ","), ") order by score limit 20000")
+  p <- tryCatch(dbGetQuery(con, sql, params = list(query)), error = function(e) e)
+  if (inherits(p, "error")) validate(paste("The search syntax was not understood.", conditionMessage(p)))
+  w <- works
+  if (length(input$domain)) w <- w[has_any(w$domains, input$domain), ]
+  if (length(input$place))  w <- w[has_any(w$place, input$place), ]
+  w <- w[is.na(w$year_n) | (w$year_n >= input$years[1] & w$year_n <= input$years[2]), ]
+  if (input$noted)    w <- w[w$has_note == 1, ]
+  if (input$verified) w <- w[w$status %in% c("verified", "filed"), ]
+  p <- p[p$key %in% w$key, ]
+  if (!nrow(p)) return(list(query = query, passages = p, works = w[0, ]))
+  # A work's score adds its three best passages, so one lucky page does not outrank a paper about the subject.
+  agg <- do.call(rbind, lapply(split(p, p$key), function(d) data.frame(
+    key = d$key[1], score = -sum(head(sort(d$score), 3)), passages = nrow(d),
+    notes = sum(d$kind == "note"), pages = sum(d$kind == "pdf"))))
+  agg <- merge(agg, w, by = "key")
+  agg <- agg[order(-agg$score), ]
+  list(query = query, passages = p, works = agg)
+})
+
+shown <- reactive(head(result()$works, input$top))
+
+output$boxes <- renderUI({
+  r <- result()
+  layout_columns(
+    value_box("Works matched", nrow(r$works)),
+    value_box("Passages", nrow(r$passages)),
+    value_box("From notes", sum(r$passages$kind == "note")),
+    value_box("From PDF pages", sum(r$passages$kind == "pdf")))
+})
+
+output$hits <- renderDT({
+  d <- shown()
+  datatable(data.frame(Key = d$key, Year = d$year, Title = d$title, Passages = d$passages,
+                       Note = ifelse(d$has_note == 1, "yes", ""), Score = round(d$score, 1)),
+            selection = list(mode = "single", selected = if (nrow(d)) 1), rownames = FALSE,
+            options = list(pageLength = 15, dom = "tip", scrollY = "55vh", scrollCollapse = TRUE))
+})
+
+chosen <- reactive({
+  d <- shown(); i <- input$hits_rows_selected
+  if (!length(i) || i > nrow(d)) return(NULL)
+  d[i, ]
+})
+
+output$passages <- renderUI({
+  w <- chosen(); req(w)
+  p <- result()$passages; p <- p[p$key == w$key, ]
+  p <- p[order(p$kind != "note", p$score), ]
+  label <- ifelse(p$kind == "pdf", paste("PDF page", p$page),
+           ifelse(p$section == "Quotation", ifelse(is.na(p$page), "Quotation", paste0("Quotation, p. ", p$page)),
+                  paste("Note,", p$section)))
+  link <- if (nzchar(w$doi)) tags$a(href = paste0("https://doi.org/", w$doi), target = "_blank", paste0("https://doi.org/", w$doi))
+          else if (nzchar(w$url)) tags$a(href = w$url, target = "_blank", w$url)
+  tagList(
+    tags$p(tags$strong(w$key), tags$br(), w$citation, tags$br(), link),
+    tags$p(class = "fetch", "Fetch the PDF with ", tags$code(sprintf("python3 library/tools/sync-pdfs.py --get %s", w$key))),
+    lapply(seq_len(nrow(head(p, 60))), function(i)
+      tags$div(class = "passage", tags$span(class = "tag", label[i]), HTML(p$snip[i]))))
+})
+
+# Marks and saved searches are written to review/, beside the dashboard, which git ignores.
+marks_file <- file.path(review_dir, "screening.csv"); searches_file <- file.path(review_dir, "searches.csv")
+read_or_empty <- function(f) if (file.exists(f)) read.csv(f, stringsAsFactors = FALSE) else NULL
+log_tick <- reactiveVal(0)
+
+output$marks <- renderUI({
+  req(chosen())
+  tags$div(class = "marks", "Mark for this question ",
+           actionButton("m_yes", "Relevant", class = "btn-sm btn-success"),
+           actionButton("m_no", "Not relevant", class = "btn-sm btn-outline-danger"),
+           actionButton("m_maybe", "Unsure", class = "btn-sm btn-outline-secondary"))
+})
+
+mark <- function(decision) {
+  w <- chosen(); req(w, nzchar(trimws(input$q)))
+  old <- read_or_empty(marks_file)
+  row <- data.frame(date = format(Sys.time(), "%Y-%m-%d %H:%M"), question = trimws(input$q),
+                    key = w$key, decision = decision, year = w$year, title = w$title)
+  if (!is.null(old)) old <- old[!(old$question == row$question & old$key == row$key), ]
+  write.csv(rbind(old, row), marks_file, row.names = FALSE)
+  log_tick(log_tick() + 1)
+  showNotification(sprintf("%s marked %s", w$key, tolower(decision)), duration = 2)
+}
+observeEvent(input$m_yes, mark("Relevant"))
+observeEvent(input$m_no, mark("Not relevant"))
+observeEvent(input$m_maybe, mark("Unsure"))
+
+observeEvent(input$save, {
+  r <- result()
+  row <- data.frame(date = format(Sys.time(), "%Y-%m-%d %H:%M"), question = trimws(input$q),
+                    match = input$mode, query = r$query, search_in = paste(input$kind, collapse = ";"),
+                    domains = paste(input$domain, collapse = ";"), places = paste(input$place, collapse = ";"),
+                    years = paste(input$years, collapse = "-"), noted_only = input$noted, checked_only = input$verified,
+                    works = nrow(r$works), passages = nrow(r$passages),
+                    top_works = paste(head(r$works$key, 20), collapse = ";"))
+  write.csv(rbind(read_or_empty(searches_file), row), searches_file, row.names = FALSE)
+  log_tick(log_tick() + 1)
+  showNotification("Search saved to the review log", duration = 2)
+})
+
+output$searches  <- renderDT({ log_tick(); datatable(read_or_empty(searches_file) %||% data.frame(), rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE)) })
+output$screening <- renderDT({ log_tick(); datatable(read_or_empty(marks_file) %||% data.frame(), rownames = FALSE, filter = "top", options = list(pageLength = 10)) })
+output$dl_searches <- downloadHandler("searches.csv", function(f) file.copy(searches_file, f))
+output$dl_marks    <- downloadHandler("screening.csv", function(f) file.copy(marks_file, f))
+
+bar <- function(v, title) {
+  if (!length(v)) return(ggplot() + theme_void())
+  t <- sort(table(v), decreasing = TRUE)
+  d <- data.frame(x = factor(names(t), levels = rev(names(t))), n = as.integer(t))
+  ggplot(d, aes(x, n)) + geom_col(fill = "#14304d") + coord_flip() + labs(x = NULL, y = title) +
+    theme_minimal(base_size = 14)
+}
+output$by_year <- renderPlot({
+  d <- result()$works; d <- d[!is.na(d$year_n), ]
+  ggplot(d, aes(year_n)) + geom_bar(fill = "#14304d") + labs(x = NULL, y = "Works") + theme_minimal(base_size = 14)
+})
+output$by_domain <- renderPlot(bar(unlist(strsplit(result()$works$domains, ";")), "Works"))
+output$by_place  <- renderPlot(bar(unlist(strsplit(result()$works$place[nzchar(result()$works$place)], ";")), "Works"))
+```

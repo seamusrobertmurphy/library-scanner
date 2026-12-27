@@ -1,0 +1,16 @@
+# Everything built from the library stays on the machine that built it. The library is
+# private, and its text, quotations and index must never reach this public repository.
+cache/
+*.sqlite
+*.sqlite-journal
+review/
+
+# Quarto, R and macOS
+.quarto/
+*_files/
+dashboard.html
+.Rproj.user/
+.Rhistory
+.DS_Store
+._*
+__pycache__/
