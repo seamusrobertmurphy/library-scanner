@@ -126,7 +126,11 @@ def main():
     todo = [w for w in works.values() if w["sha256"]]
     texts = [(w, zlib.decompress(cached[w["sha256"]]).decode()) for w in todo if w["sha256"] in cached]
     fresh = [w for w in todo if w["sha256"] not in cached]
-    print(f"  {len(texts)} PDFs read from the cache, {len(fresh)} to extract")
+    absent = [w for w in fresh if not (LIB / "library" / "pdf" / w["filename"]).exists()]
+    texts += [(w, None) for w in absent]
+    fresh = [w for w in fresh if w not in absent]
+    print(f"  {len(texts) - len(absent)} PDFs read from the cache, {len(fresh)} new to extract, "
+          f"{len(absent)} not on this machine")
     with ThreadPoolExecutor(3) as pool:
         for n, (w, txt) in enumerate(pool.map(extract, fresh), 1):
             if txt is not None:
